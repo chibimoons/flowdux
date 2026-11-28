@@ -21,18 +21,16 @@ pub.dev 배포 전에 로컬에서 패키지를 검증합니다.
 
 코드 품질은 문제 없습니다. 배포 전 다음 작업 필요:
 
-📦 배포 절차:
+📦 배포 절차 (패키지별 태그 → GitHub Actions 자동 배포):
 
-1. flowdux_flutter/pubspec.yaml 수정:
-   변경 전: flowdux:
-             path: ../flowdux
-   변경 후: flowdux: ^X.X.X  # dart/flowdux/pubspec.yaml에서 버전 확인
+1. flowdux_flutter/pubspec.yaml의 flowdux 의존성이 hosted 버전인지 확인:
+   flowdux: ^X.X.X  # path 의존성이면 CI가 배포를 거부함
 
-2. 배포 (순서 중요!):
-   cd dart/flowdux && dart pub publish
-   cd dart/flowdux_flutter && flutter pub publish
+2. 버전 bump가 머지된 커밋에 패키지별 태그 push (flowdux 먼저):
+   git tag flowdux-v<version> && git push origin flowdux-v<version>
+   git tag flowdux_flutter-v<version> && git push origin flowdux_flutter-v<version>
 
-3. 배포 후 path로 복원 (개발용)
+   태그 버전은 해당 패키지 pubspec.yaml의 version과 같아야 합니다.
 ```
 
 **핵심**: 모든 ✅ 체크 통과, path dependency 경고만 있음
@@ -91,47 +89,49 @@ flutter pub publish --dry-run  # path dependency 경고는 정상
 
 ---
 
-## 배포 순서 (중요!)
+## 배포 (패키지별 태그)
 
-flowdux_flutter가 flowdux에 의존하므로 순서가 중요합니다:
+`flowdux`와 `flowdux_flutter`는 버전이 서로 독립이며, **태그 하나가 패키지 하나를 배포**합니다.
+태그를 push하면 `.github/workflows/publish-dart.yml`이 해당 패키지만 pub.dev에 배포합니다.
 
-### 1. flowdux 배포
+| 태그 | 배포 대상 |
+|------|----------|
+| `flowdux-v<x.y.z>` | `dart/flowdux` |
+| `flowdux_flutter-v<x.y.z>` | `dart/flowdux_flutter` |
+
 ```bash
-cd dart/flowdux
-# pubspec.yaml 버전 확인
-dart pub publish
+# 버전 bump PR이 머지된 커밋에서
+git tag flowdux-v0.3.3 && git push origin flowdux-v0.3.3
+git tag flowdux_flutter-v0.3.1 && git push origin flowdux_flutter-v0.3.1
 ```
 
-### 2. flowdux_flutter 배포 준비
+워크플로우가 배포 전에 검증하는 것:
+
+- 태그 버전이 해당 패키지 `pubspec.yaml`의 `version`과 같은지 (다르면 실패)
+- `flowdux_flutter`가 `flowdux`를 `path:`로 의존하지 않는지 (path 의존성이면 실패)
+- 해당 버전이 이미 pub.dev에 있는지 (있으면 배포를 건너뛰고 성공 처리 — 재실행 안전)
+
+### 두 패키지를 함께 릴리즈할 때
+
+`flowdux_flutter`가 새 `flowdux` 버전에 의존한다면 순서가 중요합니다.
+
+1. `flowdux-v<x.y.z>` 태그 push → 워크플로우 성공 및 pub.dev 반영 확인
+2. `flowdux_flutter/pubspec.yaml`의 `flowdux: ^<x.y.z>` 제약이 방금 배포한 버전을 가리키는지 확인
+3. `flowdux_flutter-v<x.y.z>` 태그 push
+
+### 과거 태그
+
+`dart-v*`(0.1.0~0.2.1)와 `dart/*`(0.2.5, 0.3.0~0.3.2)는 이전 규칙의 태그입니다.
+두 패키지가 한 태그 네임스페이스를 공유해 버전이 충돌했기 때문에 더 이상 사용하지 않습니다.
+
+### 수동 배포 (CI를 쓸 수 없을 때)
+
 ```bash
-cd dart/flowdux_flutter
-# pubspec.yaml 수정
+cd dart/flowdux && dart pub publish
+cd dart/flowdux_flutter && flutter pub publish
 ```
 
-**변경 전:**
-```yaml
-dependencies:
-  flowdux:
-    path: ../flowdux
-```
-
-**변경 후:**
-```yaml
-dependencies:
-  flowdux: ^X.X.X  # Step 1에서 배포한 버전
-```
-
-### 3. flowdux_flutter 배포
-```bash
-flutter pub publish
-```
-
-### 4. 개발용으로 복원
-```yaml
-dependencies:
-  flowdux:
-    path: ../flowdux
-```
+수동으로 배포했더라도 같은 커밋에 패키지별 태그를 남깁니다. 이미 게시된 버전이므로 워크플로우는 배포를 건너뜁니다.
 
 ---
 
