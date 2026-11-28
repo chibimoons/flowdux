@@ -72,7 +72,7 @@ Git hooks: pre-commit(`spotlessCheck`), commit-msg(Conventional Commits), pre-pu
 
 - **Kotlin (Maven Central)**: `io.github.chibimoons`, 태그 `x.y.z` push → GitHub Actions 자동 배포 (~25분). 상세: `docs/design/MAVEN_CENTRAL_PUBLISH.md`
 - **Kotlin (JitPack — legacy)**: `com.github.chibimoons`, `jitpack.yml`로 JVM-only 빌드
-- **Dart (pub.dev)**: `flowdux`와 `flowdux_flutter`는 버전이 서로 독립. 배포 전 `./scripts/test-pubdev.sh`로 검증. 상세: `docs/design/PUBDEV_LOCAL_TEST.md`
+- **Dart (pub.dev)**: `flowdux`와 `flowdux_flutter`는 버전이 서로 독립. 패키지별 태그 `flowdux-v<x.y.z>` / `flowdux_flutter-v<x.y.z>` push → `publish-dart.yml`이 해당 패키지만 배포. 태그 버전은 `pubspec.yaml`과 일치해야 함. 상세: `docs/design/PUBDEV_LOCAL_TEST.md`
 
 ## 핵심 개념
 

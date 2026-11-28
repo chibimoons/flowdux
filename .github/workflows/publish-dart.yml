@@ -1,9 +1,15 @@
 name: Publish Dart packages to pub.dev
 
+# One tag publishes one package. The two packages are versioned independently:
+#   flowdux-v<x.y.z>          -> dart/flowdux
+#   flowdux_flutter-v<x.y.z>  -> dart/flowdux_flutter
+# The tag version must match the package's pubspec.yaml version.
+
 on:
   push:
     tags:
-      - 'dart-v*'
+      - 'flowdux-v*'
+      - 'flowdux_flutter-v*'
 
 permissions:
   contents: read
@@ -15,38 +21,116 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract version from tag
-        id: version
-        run: echo "VERSION=${GITHUB_REF#refs/tags/dart-v}" >> $GITHUB_OUTPUT
+      - name: Resolve package from tag
+        id: target
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          case "$TAG" in
+            flowdux_flutter-v*)
+              package=flowdux_flutter
+              tag_version="${TAG#flowdux_flutter-v}"
+              ;;
+            flowdux-v*)
+              package=flowdux
+              tag_version="${TAG#flowdux-v}"
+              ;;
+            *)
+              echo "::error::Unsupported tag '$TAG'. Use flowdux-v<x.y.z> or flowdux_flutter-v<x.y.z>."
+              exit 1
+              ;;
+          esac
+
+          pubspec="dart/$package/pubspec.yaml"
+          pubspec_version=$(grep '^version:' "$pubspec" | awk '{print $2}')
+          pubspec_version=${pubspec_version:-unknown}
+
+          if [ "$tag_version" != "$pubspec_version" ]; then
+            echo "::error::Tag version ($tag_version) does not match $pubspec version ($pubspec_version)."
+            exit 1
+          fi
+
+          {
+            echo "package=$package"
+            echo "version=$pubspec_version"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publishing $package $pubspec_version"
+
+      - name: Reject path dependency on flowdux
+        if: steps.target.outputs.package == 'flowdux_flutter'
+        working-directory: dart/flowdux_flutter
+        run: |
+          if grep -A1 '^  flowdux:' pubspec.yaml | grep -q 'path:'; then
+            echo "::error::flowdux_flutter depends on flowdux via path. Use a hosted version constraint (e.g. flowdux: ^x.y.z) before tagging."
+            exit 1
+          fi
+
+      - name: Check pub.dev for existing version
+        id: check
+        env:
+          PACKAGE: ${{ steps.target.outputs.package }}
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          if ! command -v curl >/dev/null 2>&1; then
+            echo "::error::curl is required to query pub.dev."
+            exit 1
+          fi
+          status=$(curl -s -o /dev/null -w '%{http_code}' "https://pub.dev/api/packages/$PACKAGE/versions/$VERSION" || echo "000")
+          status=${status:-000}
+          if [ "$status" = "200" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "$PACKAGE $VERSION is already on pub.dev — skipping publish"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "$PACKAGE $VERSION is not on pub.dev (status=$status) — publishing"
+          fi
 
       - name: Set up Dart
+        if: steps.check.outputs.exists == 'false' && steps.target.outputs.package == 'flowdux'
         uses: dart-lang/setup-dart@v1
         with:
           sdk: stable
 
       - name: Set up Flutter
+        if: steps.check.outputs.exists == 'false' && steps.target.outputs.package == 'flowdux_flutter'
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.24.0'
           channel: 'stable'
 
       - name: Setup pub.dev credentials
+        if: steps.check.outputs.exists == 'false'
+        env:
+          PUB_CREDENTIALS: ${{ secrets.PUB_CREDENTIALS }}
         run: |
           mkdir -p "$HOME/.config/dart"
-          echo '${{ secrets.PUB_CREDENTIALS }}' > "$HOME/.config/dart/pub-credentials.json"
+          printf '%s' "$PUB_CREDENTIALS" > "$HOME/.config/dart/pub-credentials.json"
 
       - name: Publish flowdux
-        run: dart pub publish --force
+        if: steps.check.outputs.exists == 'false' && steps.target.outputs.package == 'flowdux'
         working-directory: dart/flowdux
-
-      - name: Wait for pub.dev to index flowdux
-        run: sleep 30
-
-      - name: Update flowdux_flutter dependency to published version
-        run: |
-          sed -i '/flowdux:/{N;s|  flowdux:\n    path: ../flowdux|  flowdux: ^${{ steps.version.outputs.VERSION }}|}' pubspec.yaml
-        working-directory: dart/flowdux_flutter
+        run: dart pub publish --force
 
       - name: Publish flowdux_flutter
-        run: flutter pub publish --force
+        if: steps.check.outputs.exists == 'false' && steps.target.outputs.package == 'flowdux_flutter'
         working-directory: dart/flowdux_flutter
+        run: flutter pub publish --force
+
+      - name: Summary
+        if: always() && steps.target.outputs.package != ''
+        env:
+          PACKAGE: ${{ steps.target.outputs.package }}
+          VERSION: ${{ steps.target.outputs.version }}
+          EXISTS: ${{ steps.check.outputs.exists }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### Dart publish summary"
+            if [ "$EXISTS" = "true" ]; then
+              echo "- $PACKAGE $VERSION: already on pub.dev (skipped)"
+            elif [ "$JOB_STATUS" = "success" ]; then
+              echo "- $PACKAGE $VERSION: published"
+            else
+              echo "- $PACKAGE $VERSION: publish failed"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
