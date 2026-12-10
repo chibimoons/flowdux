@@ -56,7 +56,9 @@ import kotlinx.coroutines.SupervisorJob
  * @param errorProcessor Error processor for the store.
  * @param logger Logger for the store.
  * @param scope Coroutine scope for the store.
- * @return A [Store] configured with [MultiClientSyncMiddleware].
+ * @return A [Store] configured with [MultiClientSyncMiddleware]. The store is created without a
+ *         concurrency limit, because each connected client holds a processing slot for as long as
+ *         it stays connected.
  */
 fun <S : State, A : Action> createMultiClientStore(
     initialState: S,
@@ -76,5 +78,10 @@ fun <S : State, A : Action> createMultiClientStore(
         errorProcessor = errorProcessor,
         logger = logger,
         scope = scope,
+        // Every connected client keeps a long-lived listener action in the store for the lifetime
+        // of its connection, and each one occupies a processing slot. With a bounded concurrency
+        // the listeners alone exhaust the slots and the store stops processing actions, so the
+        // slot count must not cap the number of clients.
+        concurrency = Int.MAX_VALUE,
     )
 }
