@@ -4,10 +4,16 @@ import io.flowdux.Middleware
 import io.flowdux.remote.server.pattern.createSharedStateServer
 import io.flowdux.remote.server.session.BroadcastConfig
 import io.flowdux.remote.server.session.InMemorySessionRegistry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -506,4 +512,40 @@ class SharedStateServerTest {
 
         job2.cancel()
     }
+
+    // Each connected client holds a long-lived listener in the store. With the store's default
+    // concurrency (16) those listeners used to exhaust every processing slot at 15 clients,
+    // after which no action was processed at all. Runs on Dispatchers.Default because the
+    // production default scope does.
+    private fun assertAllClientActionsApplied(clients: Int) = runBlocking {
+        val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val server =
+            createSharedStateServer(
+                initialState = ServerState(),
+                reducer = serverReducer,
+                stateMapper = { ServerAction.SyncState(it) },
+                errorProcessor = serverErrorProcessor,
+            )
+        try {
+            val connections = List(clients) { MockTypedServerConnection<ServerAction>() }
+            connections.forEachIndexed { index, connection ->
+                clientScope.launch { server.handleClient("client-$index", connection) }
+            }
+            withTimeout(10_000) { while (server.sessionCount() < clients) delay(10) }
+
+            connections.forEach { it.simulateClientAction(ServerAction.ClientAdd(1)) }
+
+            withTimeout(10_000) { while (server.currentState.count < clients) delay(10) }
+            assertEquals(clients, server.currentState.count)
+        } finally {
+            clientScope.cancel()
+            server.close()
+        }
+    }
+
+    @Test
+    fun `actions from 15 concurrently connected clients are all applied`() = assertAllClientActionsApplied(15)
+
+    @Test
+    fun `actions from 200 concurrently connected clients are all applied`() = assertAllClientActionsApplied(200)
 }
