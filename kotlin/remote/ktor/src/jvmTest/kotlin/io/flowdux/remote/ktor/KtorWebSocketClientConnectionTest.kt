@@ -7,7 +7,9 @@ import io.ktor.server.engine.*
 import io.ktor.server.routing.*
 import io.ktor.server.websocket.*
 import io.ktor.websocket.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
@@ -523,9 +525,9 @@ class KtorWebSocketClientConnectionTest {
             val port = server.engine.resolvedConnectors().first().port
 
             // Repeat to increase chance of hitting race window
-            repeat(3) {
+            repeat(5) {
                 val connection = KtorWebSocketClientConnection("ws://localhost:$port/test")
-                val sendsCompleted = AtomicInteger(0)
+                val sendsStarted = AtomicInteger(0)
                 try {
                     val connectJob = launch(Dispatchers.Default) { connection.connect() }
                     withTimeout(5_000) {
@@ -538,7 +540,7 @@ class KtorWebSocketClientConnectionTest {
                             for (i in 0 until 20) {
                                 try {
                                     connection.send("t$threadId-msg$i")
-                                    sendsCompleted.incrementAndGet()
+                                    sendsStarted.incrementAndGet()
                                 } catch (_: IllegalStateException) {
                                     // Expected: disconnect() may close channels concurrently
                                     break
@@ -549,13 +551,13 @@ class KtorWebSocketClientConnectionTest {
 
                     // Wait until at least one send has completed, then disconnect
                     withTimeout(5_000) {
-                        while (sendsCompleted.get() == 0) {
+                        while (sendsStarted.get() == 0) {
                             delay(1)
                         }
                     }
                     connection.disconnect()
 
-                    withTimeout(30_000) {
+                    withTimeout(10_000) {
                         sendJobs.forEach { it.join() }
                         connectJob.join()
                     }
@@ -565,6 +567,75 @@ class KtorWebSocketClientConnectionTest {
                 }
             }
         } finally {
+            server.stop(500, 1_000)
+        }
+    }
+
+    @Test
+    fun `send suspended on a full outgoing buffer fails after disconnect`() = runBlocking {
+        val serverMayRead = CompletableDeferred<Unit>()
+        val server = embeddedServer(CIO, port = 0) {
+            install(WebSockets)
+            routing {
+                webSocket("/test") {
+                    // Do not read until told to, so the client's outgoing buffer fills up
+                    // and send() suspends.
+                    serverMayRead.await()
+                    for (frame in incoming) {
+                        // Drain so the client's close handshake can complete
+                    }
+                }
+            }
+        }.start(wait = false)
+
+        val port = server.engine.resolvedConnectors().first().port
+        val connection = KtorWebSocketClientConnection("ws://localhost:$port/test")
+        val jobs = mutableListOf<Job>()
+        try {
+            val connectJob = launch(Dispatchers.Default) { connection.connect() }.also { jobs += it }
+            withTimeout(5_000) {
+                connection.connectionState.first { it == ConnectionState.CONNECTED }
+            }
+
+            val payload = "x".repeat(256 * 1024)
+            val sent = AtomicInteger(0)
+            val sendFailure = CompletableDeferred<Throwable?>()
+            jobs +=
+                launch(Dispatchers.Default) {
+                    val failure =
+                        runCatching {
+                            while (true) {
+                                connection.send(payload)
+                                sent.incrementAndGet()
+                            }
+                        }.exceptionOrNull()
+                    sendFailure.complete(failure)
+                }
+
+            // Wait until the sender stops making progress: it is suspended on the full buffer.
+            withTimeout(30_000) {
+                var last = -1
+                var stablePolls = 0
+                while (stablePolls < 50) {
+                    delay(10)
+                    val current = sent.get()
+                    stablePolls = if (current == last && current > 0) stablePolls + 1 else 0
+                    last = current
+                }
+            }
+
+            jobs += launch(Dispatchers.Default) { connection.disconnect() }
+
+            // The suspended send must fail even though the server is still not reading.
+            val failure = withTimeout(10_000) { sendFailure.await() }
+            assertTrue(failure is IllegalStateException, "send failed with $failure")
+
+            serverMayRead.complete(Unit)
+            withTimeout(10_000) { connectJob.join() }
+            assertEquals(ConnectionState.DISCONNECTED, connection.connectionState.value)
+        } finally {
+            serverMayRead.complete(Unit)
+            jobs.forEach { it.cancel() }
             server.stop(500, 1_000)
         }
     }
