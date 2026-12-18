@@ -8,9 +8,12 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.WebSocketSession
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -114,7 +117,24 @@ class KtorWebSocketClientConnection(private val url: String, httpClient: HttpCli
             outgoingChannel.send(message)
         } catch (_: ClosedSendChannelException) {
             throw IllegalStateException("Cannot send message: WebSocket connection was closed")
+        } catch (e: CancellationException) {
+            // Either the caller was cancelled (rethrow), or the connection closed while this
+            // call was suspended on a full buffer and closeOutgoing() woke it up.
+            currentCoroutineContext().ensureActive()
+            throw IllegalStateException("Cannot send message: WebSocket connection was closed", e)
         }
+    }
+
+    /**
+     * Stops accepting outgoing messages and wakes up senders suspended on a full buffer.
+     *
+     * [Channel.close] alone leaves already-suspended senders waiting for a receiver. Once the
+     * connection is gone nothing receives anymore, so those [send] calls would never return.
+     * Messages still in the buffer are dropped; they could not be delivered anyway.
+     */
+    private fun closeOutgoing() {
+        outgoingChannel.close()
+        outgoingChannel.cancel()
     }
 
     override suspend fun connect() {
@@ -168,15 +188,18 @@ class KtorWebSocketClientConnection(private val url: String, httpClient: HttpCli
         } finally {
             terminated = true
             _connectionState.value = ConnectionState.DISCONNECTED
+            closeOutgoing()
         }
     }
 
     override suspend fun disconnect() {
         terminated = true
         _connectionState.value = ConnectionState.DISCONNECTED
+        // Before closing the session: session.close() can suspend while the peer is not reading,
+        // and suspended senders must not have to wait for it.
+        closeOutgoing()
         session?.close()
         session = null
-        outgoingChannel.close()
         incomingChannel.close()
         if (isClientOwned) {
             httpClient.close()
