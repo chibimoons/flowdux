@@ -523,9 +523,9 @@ class KtorWebSocketClientConnectionTest {
             val port = server.engine.resolvedConnectors().first().port
 
             // Repeat to increase chance of hitting race window
-            repeat(3) {
+            repeat(5) {
                 val connection = KtorWebSocketClientConnection("ws://localhost:$port/test")
-                val sendsCompleted = AtomicInteger(0)
+                val sendsStarted = AtomicInteger(0)
                 try {
                     val connectJob = launch(Dispatchers.Default) { connection.connect() }
                     withTimeout(5_000) {
@@ -538,7 +538,7 @@ class KtorWebSocketClientConnectionTest {
                             for (i in 0 until 20) {
                                 try {
                                     connection.send("t$threadId-msg$i")
-                                    sendsCompleted.incrementAndGet()
+                                    sendsStarted.incrementAndGet()
                                 } catch (_: IllegalStateException) {
                                     // Expected: disconnect() may close channels concurrently
                                     break
@@ -549,13 +549,13 @@ class KtorWebSocketClientConnectionTest {
 
                     // Wait until at least one send has completed, then disconnect
                     withTimeout(5_000) {
-                        while (sendsCompleted.get() == 0) {
+                        while (sendsStarted.get() == 0) {
                             delay(1)
                         }
                     }
                     connection.disconnect()
 
-                    withTimeout(30_000) {
+                    withTimeout(10_000) {
                         sendJobs.forEach { it.join() }
                         connectJob.join()
                     }
