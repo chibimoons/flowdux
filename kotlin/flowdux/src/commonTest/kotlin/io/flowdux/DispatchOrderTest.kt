@@ -38,6 +38,17 @@ class DispatchOrderTest {
 
         data class Blocked(val gate: CompletableDeferred<Unit>) : OrderAction
 
+        data class Spawn(val gate: CompletableDeferred<Unit>?) : OrderAction
+
+        object Noise : OrderAction
+
+        /** A stream that emits as fast as it can and never suspends on its own. */
+        object Flood :
+            OrderAction,
+            FlowHolderAction {
+            override fun toFlowAction(): Flow<Action> = flow { while (true) emit(Noise) }
+        }
+
         /** A stream that never completes, like a connection listener. */
         data class Listen(val id: Int) :
             OrderAction,
@@ -219,9 +230,92 @@ class DispatchOrderTest {
 
             gate.complete(Unit)
             store.awaitItems(1)
-            assertEquals(5, started.load())
+            withTimeout(TIMEOUT_MS) { while (started.load() < 5) delay(10) }
         } finally {
             gate.complete(Unit)
+            store.close()
+        }
+    }
+
+    @Test
+    fun `a processor that emitted a stream keeps its slot while it is still working`() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val working = CompletableDeferred<Unit>()
+        val store =
+            createStore(
+                initialState = OrderState(),
+                middlewares =
+                listOf(
+                    middleware {
+                        on<OrderAction.Spawn> { _, action ->
+                            emit(OrderAction.Listen(0))
+                            working.complete(Unit)
+                            action.gate?.await()
+                        }
+                    },
+                ),
+                reducer = reducer,
+                scope = newScope(),
+                concurrency = 1,
+            )
+        try {
+            store.dispatch(OrderAction.Spawn(gate))
+            store.dispatch(OrderAction.Append(1))
+
+            withTimeout(TIMEOUT_MS) { working.await() }
+            // The only slot belongs to the processor until it returns, whatever it emitted.
+            repeat(20) { delay(10) }
+            assertEquals(emptyList(), store.currentState.items)
+
+            gate.complete(Unit)
+            store.awaitItems(1)
+        } finally {
+            gate.complete(Unit)
+            store.close()
+        }
+    }
+
+    @Test
+    fun `a stream emitted by a finished processor does not keep the slot`() = runBlocking {
+        val store =
+            createStore(
+                initialState = OrderState(),
+                middlewares =
+                listOf(
+                    middleware {
+                        on<OrderAction.Spawn> { _, _ ->
+                            emit(OrderAction.Append(7))
+                            emit(OrderAction.Listen(0))
+                        }
+                    },
+                ),
+                reducer = reducer,
+                scope = newScope(),
+                concurrency = 1,
+            )
+        try {
+            store.dispatch(OrderAction.Spawn(gate = null))
+            store.dispatch(OrderAction.Append(1))
+
+            store.awaitItems(2)
+
+            assertEquals(listOf(7, 1), store.currentState.items)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun `a stream that emits without suspending does not block later dispatches`() = runBlocking {
+        val store = createStore(initialState = OrderState(), reducer = reducer, scope = newScope())
+        try {
+            store.dispatch(OrderAction.Flood)
+            store.dispatch(OrderAction.Append(1))
+
+            store.awaitItems(1)
+
+            assertEquals(listOf(1), store.currentState.items)
+        } finally {
             store.close()
         }
     }

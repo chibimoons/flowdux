@@ -31,4 +31,5 @@
 - 결정 4에 맞춰 `.claude/rules/kotlin-concurrency.md`의 "`Channel.UNLIMITED` 지양" 규칙에 예외(suspend가 아닌 진입점의 큐)를 추가했다.
 - `connection.send`가 suspend하면 송신 순서가 여전히 섞인다. 리모트 PR에서 다룬다.
 - 순서를 기다린 프로세서가 받는 `state` 인자는 대기 시작 시점의 스냅샷이다 (기존 동작).
-- 액션 하나에서 미들웨어가 내보내는 액션 수에는 이제 한도가 없다 (이전에는 `flatMapMerge(concurrency)`로 제한).
+- 미들웨어 하나가 내보낸 액션 중 동시에 뒤 단계를 지나는 수는 `concurrency`로 제한된다. 넘으면 내보내는 쪽이 대기한다 (이전 `flatMapMerge(concurrency)`와 같은 backpressure).
+- 처리 자리는 "셈에 드는 작업"이 모두 끝나면 반납한다. `FlowHolderAction`과 거기서 나온 액션은 셈에 들지 않는다. 프로세서가 스트림을 내보낸 뒤에도 일하는 동안은 자리를 유지한다.

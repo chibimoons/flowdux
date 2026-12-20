@@ -20,7 +20,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeout
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.decrementAndFetch
+import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -85,6 +88,7 @@ class Store<S : State, A : Action> internal constructor(
                 val slot = Slot(slots)
                 // UNDISPATCHED: processing starts right here, in queue order, and runs until its
                 // first suspension before the next action is taken from the queue.
+                if (action is FlowHolderAction) slot.release()
                 launch(start = CoroutineStart.UNDISPATCHED) {
                     try {
                         processAction(action, this@channelFlow, slot)
@@ -98,7 +102,7 @@ class Store<S : State, A : Action> internal constructor(
 
     private suspend fun processAction(action: A, output: SendChannel<A>, slot: Slot) {
         try {
-            coroutineScope { runChain(action, index = 0, output, slot) }
+            coroutineScope { runChain(action, index = 0, output, slot, holdsSlot = true) }
         } catch (e: CancellationException) {
             throw e
         } catch (
@@ -114,29 +118,72 @@ class Store<S : State, A : Action> internal constructor(
 
     /**
      * Runs [action] through the middlewares from [index] on and sends what comes out of the last
-     * one to [output]. Every action a middleware emits continues down the chain in its own
-     * coroutine, so a slow continuation does not hold back the middleware's next emission.
+     * one to [output].
+     *
+     * Every action a middleware emits continues down the chain in its own coroutine, so a slow
+     * continuation does not hold back the middleware's next emission. At most `concurrency`
+     * continuations of one emitter are in flight; beyond that the emitter suspends, which is the
+     * backpressure that keeps a fast stream from piling up work.
+     *
+     * [holdsSlot] says whether this part of the work counts against the store's concurrency
+     * limit. It is dropped for a [FlowHolderAction] and everything that comes out of it: a stream
+     * is not a unit of work. The slot itself is freed once no counted work is left.
      */
-    private suspend fun runChain(action: A, index: Int, output: SendChannel<A>, slot: Slot) {
-        if (action is FlowHolderAction) slot.release()
-        if (index == middlewares.size) {
-            if (isLoggingEnabled) logger.onMiddlewaresCompleted(action)
-            output.send(action)
-            return
-        }
-        val middleware = middlewares[index]
-        if (isLoggingEnabled) logger.onMiddlewareProcessing(middleware.name, action)
-        coroutineScope {
-            middleware.process(getState = { currentState }, action = action).collect { emitted ->
-                launch(start = CoroutineStart.UNDISPATCHED) { runChain(emitted, index + 1, output, slot) }
+    private suspend fun runChain(action: A, index: Int, output: SendChannel<A>, slot: Slot, holdsSlot: Boolean) {
+        val counted = holdsSlot && action !is FlowHolderAction
+        if (counted) slot.enter()
+        var exited = !counted
+        try {
+            if (index == middlewares.size) {
+                if (isLoggingEnabled) logger.onMiddlewaresCompleted(action)
+                output.send(action)
+                return
             }
+            val middleware = middlewares[index]
+            if (isLoggingEnabled) logger.onMiddlewareProcessing(middleware.name, action)
+            coroutineScope {
+                val inFlight = Semaphore(concurrency)
+                middleware.process(getState = { currentState }, action = action).collect { emitted ->
+                    inFlight.acquire()
+                    // UNDISPATCHED keeps emission order, and lets the continuation register its
+                    // slot use before this emitter can give up its own.
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            runChain(emitted, index + 1, output, slot, counted)
+                        } finally {
+                            inFlight.release()
+                        }
+                    }
+                }
+                // This emitter is done; continuations still running account for themselves.
+                if (!exited) {
+                    exited = true
+                    slot.exit()
+                }
+            }
+        } finally {
+            if (!exited) slot.exit()
         }
     }
 
-    /** One processing slot of the store; safe to release more than once. */
+    /**
+     * One processing slot of the store. It is taken when an action is picked from the queue and
+     * freed when the last piece of counted work for that action finishes, or right away for an
+     * action that has none.
+     */
     private class Slot(private val slots: Semaphore) {
+        private val working = AtomicInt(0)
         private val released = AtomicBoolean(false)
 
+        fun enter() {
+            working.incrementAndFetch()
+        }
+
+        fun exit() {
+            if (working.decrementAndFetch() == 0) release()
+        }
+
+        /** Safe to call more than once. */
         fun release() {
             if (released.compareAndSet(expectedValue = false, newValue = true)) slots.release()
         }
@@ -164,6 +211,11 @@ class Store<S : State, A : Action> internal constructor(
         if (!_isClosed.compareAndSet(expectedValue = false, newValue = true)) return
         actionFlow.close()
         scope.cancel()
+        // A closed channel keeps what was queued. Nothing will read it anymore, so drop it
+        // instead of holding on to the payloads for as long as the store is referenced.
+        do {
+            val dropped = actionFlow.tryReceive()
+        } while (dropped.isSuccess)
     }
 
     private fun reduceAction(currentState: S, action: A): S {
