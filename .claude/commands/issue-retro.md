@@ -154,7 +154,7 @@ git add .claude/rules/ .claude/mistakes.md .claude/commands/ docs/issue/$ARGUMEN
 git commit -m "$(cat <<'EOF'
 chore: apply retrospective improvements from #$ARGUMENTS
 
-Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+Co-Authored-By: {현재 세션의 모델명} <noreply@anthropic.com>
 EOF
 )"
 ```

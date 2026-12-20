@@ -1,3 +1,8 @@
+---
+description: "기존 PR의 리뷰 코멘트와 CI 실패 대응 — 수정, 답글, Copilot 재리뷰 대기"
+argument-hint: <PR번호>
+---
+
 # PR 리뷰 & CI 대응
 
 기존 PR의 코드리뷰와 CI 결과에 대응합니다. 인자로 PR 번호를 받습니다: `/pr-respond 123`
@@ -43,7 +48,7 @@ gh api repos/chibimoons/flowdux/pulls/<pr-number>/comments/<comment-id>/replies 
   -X POST -f body="Fixed. <설명>"
 ```
 
-**중요: 모든 리뷰 코멘트에 반드시 답글을 남기세요. 수정 여부와 관계없이.**
+모든 리뷰 코멘트에 답글을 남깁니다. 수정하지 않은 코멘트에는 그 이유를 적습니다.
 
 ## 4. CI 실패 대응
 

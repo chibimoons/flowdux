@@ -1,3 +1,8 @@
+---
+description: "Kotlin 릴리즈 — release 브랜치 생성, 버전 갱신, PR, 태그 push까지"
+argument-hint: <버전>
+---
+
 # 릴리즈
 
 Kotlin 릴리즈를 수행합니다. 인자로 버전을 받습니다: `/release 1.16.0`
@@ -28,8 +33,10 @@ git checkout -b release/<version>
 아래 파일들의 버전을 업데이트하세요:
 
 - `gradle.properties` → `flowdux.version=<version>`
+- `README.md` → 모든 dependency 버전
 - `docs/guide/remote.md` → 모든 dependency 버전
 - `docs/guide/timetravel.md` → 모든 dependency 버전
+- `docs/guide/getting-started.md` → 모든 dependency 버전
 - 기타 버전 참조가 있는 문서 확인: `grep -r "chibimoons:flowdux" docs/`
 
 ## 5. 커밋 & 푸시
@@ -39,7 +46,7 @@ git add <files>
 git commit -m "$(cat <<'EOF'
 chore: bump version to <version>
 
-Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+Co-Authored-By: {현재 세션의 모델명} <noreply@anthropic.com>
 EOF
 )"
 git push -u origin release/<version>
