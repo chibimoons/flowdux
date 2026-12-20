@@ -22,11 +22,12 @@ import kotlin.reflect.KClass
  * the entire middleware chain.
  *
  * @param dispatch function to re-dispatch actions through the full Store pipeline.
- *   Used when a FlowHolderAction has [FlowActionDelivery.Dispatch] delivery mode.
+ *   Used when a FlowHolderAction has [FlowActionDelivery.Dispatch] delivery mode. It suspends
+ *   while the store has a backlog of re-dispatched actions, which slows the stream down.
  */
 internal class FlowHolderMiddleware<S : State, A : Action>(
     private val logger: StoreLogger<S, A>,
-    private val dispatch: (A) -> Unit,
+    private val dispatch: suspend (A) -> Unit,
 ) : Middleware<S, A> {
     override val processors: ActionProcessorMap<S, A> = emptyMap()
     private val isLoggingEnabled = logger::class != NoOpStoreLogger::class
