@@ -76,7 +76,7 @@ Args: $ARGUMENTS
 | 문서 | `docs/` | `docs` |
 | 리팩터링 | `feature/` | `refactor` |
 | 성능 개선 | `feature/` | `perf` |
-| 보안 수정 | `fix/` | `security` |
+| 보안 수정 | `fix/` | `fix` |
 | 기타 | `feature/` | `chore` |
 
 > **참고**: `test`, `refactor`, `perf`, `chore` 작업은 `feature/` 브랜치를 사용합니다.
@@ -98,7 +98,7 @@ Args: $ARGUMENTS
 
 브랜치: {prefix}/{issue-number}-{description} (문서 작업: docs/{short-description})
 타겟: develop
-유형: {feat/fix/test/refactor/perf/security/docs/chore}
+유형: {feat/fix/test/refactor/perf/docs/chore}
 스코프: {모듈명}
 
 | # | 수정 파일 | 변경 내용 | 이유 |
@@ -169,7 +169,7 @@ git add {수정된 파일들} docs/issue/$ARGUMENTS/
 git commit -m "$(cat <<'EOF'
 {type}({scope}): {description}
 
-Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+Co-Authored-By: {현재 세션의 모델명} <noreply@anthropic.com>
 EOF
 )"
 git push -u origin {branch-name}

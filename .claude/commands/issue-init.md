@@ -70,7 +70,7 @@ Agent(Explore) 서브에이전트로 이슈에서 요구하는 수정 범위를 
 | 문서 | `docs/` | `docs` |
 | 리팩터링 | `feature/` | `refactor` |
 | 성능 개선 | `feature/` | `perf` |
-| 보안 수정 | `fix/` | `security` |
+| 보안 수정 | `fix/` | `fix` |
 | 기타 | `feature/` | `chore` |
 
 > **참고**: `test`, `refactor`, `perf`, `chore` 작업은 `feature/` 브랜치를 사용합니다.
@@ -102,7 +102,7 @@ mkdir -p docs/issue/$ARGUMENTS
 - 브랜치 (일반): `{prefix}/{issue-number}-{description}`
 - 브랜치 (문서 docs): `docs/{description}` (이슈 번호 없음)
 - 타겟: `develop`
-- 유형: `{feat/fix/test/refactor/perf/security/docs/chore}`
+- 유형: `{feat/fix/test/refactor/perf/docs/chore}`
 - 스코프: `{모듈명}`
 
 ## 수정 대상

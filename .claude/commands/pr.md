@@ -1,3 +1,7 @@
+---
+description: "PR 워크플로우 — 로컬 리뷰 → PR 생성 → Copilot 리뷰·CI 대응 → 머지 준비 보고"
+---
+
 # PR 워크플로우
 
 PR 생성부터 머지까지 전체 라이프사이클을 수행합니다.
@@ -40,7 +44,7 @@ git log --oneline <base-branch>..HEAD
 
 ### 1-5. 로컬 코드 리뷰
 
-PR 생성 전에 전체 변경사항을 리뷰합니다. Task(general-purpose) 서브에이전트에 아래 프롬프트를 전달하세요:
+PR 생성 전에 전체 변경사항을 리뷰합니다. Agent(general-purpose) 서브에이전트에 아래 프롬프트를 전달하세요:
 
 ```
 코드 리뷰를 수행하세요. 수정은 하지 마세요.
@@ -145,7 +149,7 @@ gh api repos/chibimoons/flowdux/pulls/<pr-number>/comments/<comment-id>/replies 
   -X POST -f body="Fixed. <설명>"
 ```
 
-**중요: 모든 리뷰 코멘트에 반드시 답글을 남기세요. 수정 여부와 관계없이.**
+모든 리뷰 코멘트에 답글을 남깁니다. 수정하지 않은 코멘트에는 그 이유를 적습니다.
 
 ### 2-3. CI 실패 대응
 

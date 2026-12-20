@@ -86,7 +86,7 @@ hotfix/xxx
 git commit -m "$(cat <<'EOF'
 feat(module): description
 
-Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+Co-Authored-By: {현재 세션의 모델명} <noreply@anthropic.com>
 EOF
 )"
 ```
