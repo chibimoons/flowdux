@@ -59,7 +59,7 @@ ls .claude/rules/
 
 ## Phase 3: 회고 분석
 
-Agent(general-purpose) 서브에이전트에 아래 프롬프트와 자료를 전달합니다:
+Agent(general-purpose, model: sonnet) 서브에이전트에 아래 프롬프트와 자료를 전달합니다:
 
 ```
 당신은 소프트웨어 개발 프로세스 개선 전문가입니다.

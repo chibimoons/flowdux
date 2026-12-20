@@ -26,20 +26,8 @@ FlowDux — Kotlin Multiplatform과 Dart/Flutter용 Redux 스타일 상태관리
 
 Gradle 프로젝트 이름과 디렉터리가 다르다. 매핑은 `settings.gradle.kts`가 기준.
 
-| Gradle 프로젝트 | 디렉터리 | 내용 |
-|---|---|---|
-| `:kotlin:flowdux` | `kotlin/flowdux` | 코어 (Store, Reducer, Middleware, ExecutionStrategy) |
-| `:kotlin:flowdux-timetravel` | `kotlin/timetravel` | 타임 트래블 디버깅 (`TimeTravelStore`) |
-| `:kotlin:flowdux-remote-core` | `kotlin/remote/core` | 공유 액션 마커 |
-| `:kotlin:flowdux-remote-client` | `kotlin/remote/client` | 클라이언트 미들웨어, 연결 인터페이스, 재연결 |
-| `:kotlin:flowdux-remote-server` | `kotlin/remote/server` | 서버 미들웨어, 연결 인터페이스, 서버 패턴 |
-| `:kotlin:flowdux-remote-serialization` | `kotlin/remote/serialization` | 코덱, kotlinx.serialization 바인딩, typed 연결 브리지 |
-| `:kotlin:flowdux-remote-ktor` | `kotlin/remote/ktor` | Ktor WebSocket 구현 |
-| `:kotlin:flowdux-remote-auth` | `kotlin/remote/auth` | 연결 인증 핸드셰이크 |
-| `:kotlin:flowdux-remote-multiplexer` | `kotlin/remote/multiplexer` | 연결 하나에 여러 채널(room) 다중화 |
-| `:kotlin:flowdux-remote-node-mediator` | `kotlin/remote/node-mediator` | 중앙 노드 ↔ 워커 노드 간 room 라우팅 (스케일아웃) |
-| `:kotlin:flowdux-benchmark` | `kotlin/benchmark` | 벤치마크 (JVM 전용, 배포 안 함) |
-
+- `:kotlin:flowdux-remote-<x>` → `kotlin/remote/<x>` (core, client, server, serialization, ktor, auth, multiplexer, node-mediator)
+- `:kotlin:flowdux-timetravel` → `kotlin/timetravel`, `:kotlin:flowdux-benchmark` → `kotlin/benchmark` (JVM 전용, 배포 안 함)
 - `kotlin/samples/flowdux/` — 코어 샘플: jvm, android, web, wasm, kmm
 - `kotlin/samples/flowdux-remote/` — 리모트 샘플: shared, simple, multi-client, multi-room, multi-device, multiplexer, node-mediator, scaling, poker, auth, web
 - `dart/flowdux/` — Dart 코어 (pub.dev `flowdux`)
