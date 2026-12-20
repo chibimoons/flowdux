@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
@@ -46,6 +47,15 @@ class DispatchOrderTest {
         object Flood :
             OrderAction,
             FlowHolderAction {
+            override fun toFlowAction(): Flow<Action> = flow { while (true) emit(Noise) }
+        }
+
+        /** Like [Flood], but its inner actions go back through the whole pipeline. */
+        object FloodDispatch :
+            OrderAction,
+            FlowHolderAction {
+            override val delivery = FlowActionDelivery.Dispatch
+
             override fun toFlowAction(): Flow<Action> = flow { while (true) emit(Noise) }
         }
 
@@ -284,8 +294,9 @@ class DispatchOrderTest {
                 listOf(
                     middleware {
                         on<OrderAction.Spawn> { _, _ ->
-                            emit(OrderAction.Append(7))
                             emit(OrderAction.Listen(0))
+                            emit(OrderAction.Append(7))
+                            emit(OrderAction.Listen(1))
                         }
                     },
                 ),
@@ -318,6 +329,43 @@ class DispatchOrderTest {
         } finally {
             store.close()
         }
+    }
+
+    @Test
+    fun `a Dispatch delivery stream that emits without suspending does not block later dispatches`() = runBlocking {
+        val store = createStore(initialState = OrderState(), reducer = reducer, scope = newScope())
+        try {
+            store.dispatch(OrderAction.FloodDispatch)
+            store.dispatch(OrderAction.Append(1))
+
+            store.awaitItems(1)
+
+            assertEquals(listOf(1), store.currentState.items)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun `cancelling the scope closes the store`() = runBlocking {
+        val scope = newScope()
+        val store = createStore(initialState = OrderState(), reducer = reducer, scope = scope)
+        try {
+            scope.cancel()
+
+            withTimeout(TIMEOUT_MS) { while (!store.isClosed) delay(10) }
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun `a store created with a cancelled scope is closed`() {
+        val scope = newScope().also { it.cancel() }
+
+        val store = createStore(initialState = OrderState(), reducer = reducer, scope = scope)
+
+        assertEquals(true, store.isClosed)
     }
 
     @Test

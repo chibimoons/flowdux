@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
@@ -29,6 +30,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 private const val DEFAULT_CONCURRENCY = 16
+private const val STREAM_BACKLOG = 64
 
 /**
  * Holds state and runs dispatched actions through the middleware chain into the reducer.
@@ -57,6 +59,12 @@ private const val DEFAULT_CONCURRENCY = 16
  *
  * [dispatch] never suspends and never drops an action, so the queue is unbounded: a producer
  * that dispatches faster than the store can process grows memory instead of being slowed down.
+ * Streams are different: a [FlowHolderAction] with [FlowActionDelivery.Dispatch] can suspend, and
+ * does so while too many of its inner actions are still waiting in the queue.
+ *
+ * ## Lifetime
+ *
+ * The store closes itself when its scope completes, so a cancelled scope behaves like [close].
  */
 @OptIn(ExperimentalAtomicApi::class)
 class Store<S : State, A : Action> internal constructor(
@@ -74,7 +82,11 @@ class Store<S : State, A : Action> internal constructor(
 
     // Unbounded on purpose: dispatch() is a non-suspending function that must neither block the
     // caller nor drop actions, and enqueueing directly from the caller is what preserves order.
-    private val actionFlow = Channel<A>(Channel.UNLIMITED)
+    private val actionFlow = Channel<Any>(Channel.UNLIMITED)
+
+    // Inner actions a Dispatch-delivery stream puts back into the queue. A stream can suspend,
+    // unlike dispatch(), so it waits here once this many of them are queued.
+    private val streamBacklog = Semaphore(STREAM_BACKLOG)
     private val _isClosed = AtomicBoolean(false)
     private val isLoggingEnabled = logger::class != NoOpStoreLogger::class
 
@@ -83,7 +95,8 @@ class Store<S : State, A : Action> internal constructor(
     private val stateFlow =
         channelFlow {
             val slots = Semaphore(concurrency)
-            for (action in actionFlow) {
+            for (queued in actionFlow) {
+                val action = unwrap(queued)
                 slots.acquire()
                 val slot = Slot(slots)
                 // UNDISPATCHED: processing starts right here, in queue order, and runs until its
@@ -100,9 +113,15 @@ class Store<S : State, A : Action> internal constructor(
         }.map { reduceAction(state.value, it) }
             .stateIn(scope, SharingStarted.Eagerly, initialState)
 
+    init {
+        // A store whose scope is gone has nothing left to read the queue, so close it: later
+        // dispatches are rejected instead of piling up. Runs right away for a cancelled scope.
+        scope.coroutineContext[Job]?.invokeOnCompletion { close() }
+    }
+
     private suspend fun processAction(action: A, output: SendChannel<A>, slot: Slot) {
         try {
-            coroutineScope { runChain(action, index = 0, output, slot, holdsSlot = true) }
+            coroutineScope { runChain(action, index = 0, output, slot, holdsSlot = true, emitterPermit = null) }
         } catch (e: CancellationException) {
             throw e
         } catch (
@@ -121,18 +140,35 @@ class Store<S : State, A : Action> internal constructor(
      * one to [output].
      *
      * Every action a middleware emits continues down the chain in its own coroutine, so a slow
-     * continuation does not hold back the middleware's next emission. At most `concurrency`
-     * continuations of one emitter are in flight; beyond that the emitter suspends, which is the
-     * backpressure that keeps a fast stream from piling up work.
+     * next step does not hold back the middleware's next emission. At most `concurrency` of those
+     * next steps are in flight per emitter; beyond that the emitter suspends, which is the
+     * backpressure that keeps a fast stream from piling up work. [emitterPermit] is this step's
+     * share of that allowance and is returned when the step itself is done, not when everything
+     * it emitted is. An emitted [FlowHolderAction] takes no share, since it may never end.
      *
      * [holdsSlot] says whether this part of the work counts against the store's concurrency
      * limit. It is dropped for a [FlowHolderAction] and everything that comes out of it: a stream
      * is not a unit of work. The slot itself is freed once no counted work is left.
      */
-    private suspend fun runChain(action: A, index: Int, output: SendChannel<A>, slot: Slot, holdsSlot: Boolean) {
+    @Suppress("LongParameterList")
+    private suspend fun runChain(
+        action: A,
+        index: Int,
+        output: SendChannel<A>,
+        slot: Slot,
+        holdsSlot: Boolean,
+        emitterPermit: Semaphore?,
+    ) {
         val counted = holdsSlot && action !is FlowHolderAction
         if (counted) slot.enter()
-        var exited = !counted
+        var finished = false
+
+        fun finish() {
+            if (finished) return
+            finished = true
+            if (counted) slot.exit()
+            emitterPermit?.release()
+        }
         try {
             if (index == middlewares.size) {
                 if (isLoggingEnabled) logger.onMiddlewaresCompleted(action)
@@ -144,25 +180,19 @@ class Store<S : State, A : Action> internal constructor(
             coroutineScope {
                 val inFlight = Semaphore(concurrency)
                 middleware.process(getState = { currentState }, action = action).collect { emitted ->
-                    inFlight.acquire()
+                    // A stream may never end, so it must not use up the emitter's allowance.
+                    val permit = if (emitted is FlowHolderAction) null else inFlight.also { it.acquire() }
                     // UNDISPATCHED keeps emission order, and lets the continuation register its
                     // slot use before this emitter can give up its own.
                     launch(start = CoroutineStart.UNDISPATCHED) {
-                        try {
-                            runChain(emitted, index + 1, output, slot, counted)
-                        } finally {
-                            inFlight.release()
-                        }
+                        runChain(emitted, index + 1, output, slot, counted, permit)
                     }
                 }
-                // This emitter is done; continuations still running account for themselves.
-                if (!exited) {
-                    exited = true
-                    slot.exit()
-                }
+                // This step is done; what it emitted accounts for itself from here on.
+                finish()
             }
         } finally {
-            if (!exited) slot.exit()
+            finish()
         }
     }
 
@@ -205,6 +235,32 @@ class Store<S : State, A : Action> internal constructor(
         if (isLoggingEnabled) logger.onActionDispatched(action)
         // Fails only when close() ran between the check above and here.
         if (actionFlow.trySend(action).isFailure && isLoggingEnabled) logger.onDispatchAfterClose(action)
+    }
+
+    /**
+     * Queues an inner action of a [FlowActionDelivery.Dispatch] stream. Suspends while too many
+     * of them are waiting in the queue, so a stream that emits faster than the store processes
+     * is slowed down instead of filling the queue.
+     */
+    internal suspend fun dispatchFromStream(action: A) {
+        if (_isClosed.load()) {
+            if (isLoggingEnabled) logger.onDispatchAfterClose(action)
+            return
+        }
+        streamBacklog.acquire()
+        if (isLoggingEnabled) logger.onActionDispatched(action)
+        if (actionFlow.trySend(StreamItem(action)).isFailure) {
+            streamBacklog.release()
+            if (isLoggingEnabled) logger.onDispatchAfterClose(action)
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun unwrap(queued: Any): A = if (queued is StreamItem) {
+        streamBacklog.release()
+        queued.action as A
+    } else {
+        queued as A
     }
 
     fun close() {
@@ -262,9 +318,8 @@ class Store<S : State, A : Action> internal constructor(
             actionFlow.send(it)
         }
         val signal = CompletableDeferred<Unit>()
-        @Suppress("UNCHECKED_CAST")
         try {
-            actionFlow.send(DrainSentinel(signal) as A)
+            actionFlow.send(DrainSentinel(signal))
         } catch (_: ClosedSendChannelException) {
             close()
             return
@@ -278,6 +333,8 @@ class Store<S : State, A : Action> internal constructor(
     }
 
     private class DrainSentinel(val signal: CompletableDeferred<Unit>) : Action
+
+    private class StreamItem(val action: Action)
 }
 
 /**
@@ -302,7 +359,7 @@ fun <S : State, A : Action> createStore(
     lateinit var store: Store<S, A>
     val allMiddlewares =
         middlewares +
-            FlowHolderMiddleware<S, A>(logger, dispatch = { store.dispatch(it) })
+            FlowHolderMiddleware<S, A>(logger, dispatch = { store.dispatchFromStream(it) })
     store =
         Store(
             initialState = initialState,

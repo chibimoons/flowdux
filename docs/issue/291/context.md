@@ -26,6 +26,12 @@
 - suspend하는 프로세서는 뒤 액션에 추월당할 수 있다. 순서가 필요하면 `sequential()`을 쓴다.
 - `concurrent()`를 붙인 액션은 순서를 보장하지 않는다.
 
+## 리뷰에서 추가된 동작
+
+- `Dispatch` 전달 스트림의 내부 액션은 큐에 64개가 쌓이면 스트림이 대기한다 (suspend할 수 있는 경로에만 backpressure). 리모트 리스너의 수신도 이 경로라 네트워크까지 backpressure가 걸린다.
+- 내보내기 한도는 해당 단계(미들웨어 하나의 처리)가 끝나면 반납하고, 내보낸 `FlowHolderAction`은 한도를 쓰지 않는다.
+- 스코프가 끝나면 스토어도 닫힌다. 닫힌 뒤 dispatch는 버려지고 로거에 보고된다.
+
 ## 제약 조건·미해결
 
 - 결정 4에 맞춰 `.claude/rules/kotlin-concurrency.md`의 "`Channel.UNLIMITED` 지양" 규칙에 예외(suspend가 아닌 진입점의 큐)를 추가했다.
