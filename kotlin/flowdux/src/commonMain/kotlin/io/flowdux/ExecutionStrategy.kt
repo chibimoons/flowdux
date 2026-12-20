@@ -6,6 +6,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -120,9 +121,13 @@ class TakeLeading : ExecutionStrategy {
 }
 
 /**
- * Queues actions and processes them one at a time, preserving order.
+ * Queues actions and processes them one at a time, in dispatch order.
  * Unlike [TakeLeading] which ignores new actions, this strategy waits
  * for the current action to complete before processing the next one.
+ *
+ * The order holds for actions dispatched to the same store: the store starts each action in
+ * dispatch order, so they line up for this strategy in that order. The `state` argument of a
+ * queued processor is the snapshot taken when the action started waiting, not when it runs.
  *
  * Use [group] in middleware to coordinate sequential processing across different action types.
  */
@@ -318,13 +323,22 @@ class RetryWithBackoff(
  * Each action will execute independently regardless of other actions.
  *
  * Use this when you want multiple instances of the same action to run in parallel.
+ * Actions handled with this strategy are not ordered relative to each other or to other
+ * actions: each processor is handed to the dispatcher before it runs, so a later action can
+ * reach the reducer first. Other action types keep their dispatch order.
  */
 class Concurrent : ExecutionStrategy {
     override val category = StrategyCategory.CONCURRENCY
 
     override fun <S, A, T : A> wrap(
         processor: suspend FlowCollector<A>.(state: S, action: T) -> Unit,
-    ): suspend FlowCollector<A>.(state: S, action: T) -> Unit = processor
+    ): suspend FlowCollector<A>.(state: S, action: T) -> Unit = { state, action ->
+        // The store starts every action in dispatch order on the pipeline's own coroutine.
+        // Yielding hands this one to the dispatcher so the next action can start right away
+        // and CPU-bound processors really run in parallel.
+        yield()
+        processor(state, action)
+    }
 }
 
 // Convenience factory functions

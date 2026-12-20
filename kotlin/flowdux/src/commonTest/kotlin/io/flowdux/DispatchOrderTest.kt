@@ -1,0 +1,269 @@
+package io.flowdux
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+
+/**
+ * Ordering and slot-accounting guarantees of the store pipeline.
+ *
+ * These run on [Dispatchers.Default]: a single-threaded test scheduler executes launched
+ * coroutines in FIFO order and hides every ordering problem this file is about.
+ */
+@OptIn(ExperimentalAtomicApi::class)
+class DispatchOrderTest {
+    private data class OrderState(val items: List<Int> = emptyList()) : State
+
+    private sealed interface OrderAction : Action {
+        data class Append(val value: Int) : OrderAction
+
+        data class Slow(val value: Int) : OrderAction
+
+        data class Parallel(val value: Int) : OrderAction
+
+        data class Blocked(val gate: CompletableDeferred<Unit>) : OrderAction
+
+        /** A stream that never completes, like a connection listener. */
+        data class Listen(val id: Int) :
+            OrderAction,
+            FlowHolderAction {
+            override val strategy: ExecutionStrategy = sharedConcurrent
+
+            override fun toFlowAction(): Flow<Action> = flow { awaitCancellation() }
+        }
+
+        data class Replay(val count: Int) :
+            OrderAction,
+            FlowHolderAction {
+            override val delivery = FlowActionDelivery.Dispatch
+
+            override fun toFlowAction(): Flow<Action> = (0 until count).asFlow().let { values ->
+                flow { values.collect { emit(Append(it)) } }
+            }
+        }
+    }
+
+    private companion object {
+        val sharedConcurrent = concurrent()
+        const val TIMEOUT_MS = 10_000L
+    }
+
+    private val reducer =
+        Reducer<OrderState, OrderAction> { state, action ->
+            when (action) {
+                is OrderAction.Append -> state.copy(items = state.items + action.value)
+                is OrderAction.Slow -> state.copy(items = state.items + action.value)
+                is OrderAction.Parallel -> state.copy(items = state.items + action.value)
+                else -> state
+            }
+        }
+
+    private fun newScope() = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    private fun middleware(block: Middleware.ActionProcessorBuilder<OrderState, OrderAction>.() -> Unit) =
+        object : Middleware<OrderState, OrderAction> {
+            override val processors = buildProcessors(block)
+        }
+
+    private suspend fun Store<OrderState, OrderAction>.awaitItems(count: Int) {
+        withTimeout(TIMEOUT_MS) { while (currentState.items.size < count) delay(10) }
+    }
+
+    @Test
+    fun `actions without processors reach the reducer in dispatch order`() = runBlocking {
+        repeat(20) {
+            val store = createStore(initialState = OrderState(), reducer = reducer, scope = newScope())
+            try {
+                val count = 500
+                for (i in 0 until count) store.dispatch(OrderAction.Append(i))
+
+                store.awaitItems(count)
+
+                assertEquals((0 until count).toList(), store.currentState.items)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test
+    fun `actions passing through a non-suspending processor keep dispatch order`() = runBlocking {
+        repeat(20) {
+            val store =
+                createStore(
+                    initialState = OrderState(),
+                    middlewares = listOf(middleware { on<OrderAction.Append> { _, action -> emit(action) } }),
+                    reducer = reducer,
+                    scope = newScope(),
+                )
+            try {
+                val count = 500
+                for (i in 0 until count) store.dispatch(OrderAction.Append(i))
+
+                store.awaitItems(count)
+
+                assertEquals((0 until count).toList(), store.currentState.items)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test
+    fun `sequential keeps dispatch order for a suspending processor`() = runBlocking {
+        repeat(20) {
+            val store =
+                createStore(
+                    initialState = OrderState(),
+                    middlewares =
+                    listOf(
+                        middleware {
+                            on<OrderAction.Slow>(sequential()) { _, action ->
+                                yield()
+                                emit(action)
+                            }
+                        },
+                    ),
+                    reducer = reducer,
+                    scope = newScope(),
+                )
+            try {
+                val count = 200
+                for (i in 0 until count) store.dispatch(OrderAction.Slow(i))
+
+                store.awaitItems(count)
+
+                assertEquals((0 until count).toList(), store.currentState.items)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test
+    fun `inner actions of a Dispatch delivery stream keep emission order`() = runBlocking {
+        repeat(20) {
+            val store = createStore(initialState = OrderState(), reducer = reducer, scope = newScope())
+            try {
+                val count = 300
+                store.dispatch(OrderAction.Replay(count))
+
+                store.awaitItems(count)
+
+                assertEquals((0 until count).toList(), store.currentState.items)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @Test
+    fun `never-ending FlowHolderActions do not use up processing slots`() = runBlocking {
+        val store = createStore(initialState = OrderState(), reducer = reducer, scope = newScope(), concurrency = 2)
+        try {
+            repeat(50) { store.dispatch(OrderAction.Listen(it)) }
+            store.dispatch(OrderAction.Append(1))
+
+            store.awaitItems(1)
+
+            assertEquals(listOf(1), store.currentState.items)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun `a running processor holds its slot until it completes`() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val started = AtomicInt(0)
+        val store =
+            createStore(
+                initialState = OrderState(),
+                middlewares =
+                listOf(
+                    middleware {
+                        on<OrderAction.Blocked>(concurrent()) { _, action ->
+                            started.incrementAndFetch()
+                            action.gate.await()
+                        }
+                    },
+                ),
+                reducer = reducer,
+                scope = newScope(),
+                concurrency = 2,
+            )
+        try {
+            repeat(5) { store.dispatch(OrderAction.Blocked(gate)) }
+            store.dispatch(OrderAction.Append(1))
+
+            withTimeout(TIMEOUT_MS) { while (started.load() < 2) delay(10) }
+            // Both slots are taken, so the remaining three must not start and Append must wait.
+            repeat(20) { delay(10) }
+            assertEquals(2, started.load())
+            assertEquals(emptyList(), store.currentState.items)
+
+            gate.complete(Unit)
+            store.awaitItems(1)
+            assertEquals(5, started.load())
+        } finally {
+            gate.complete(Unit)
+            store.close()
+        }
+    }
+
+    @Test
+    fun `concurrent processors run in parallel and all results are applied`() = runBlocking {
+        val parallelism = 8
+        val running = AtomicInt(0)
+        val allRunning = CompletableDeferred<Unit>()
+        val store =
+            createStore(
+                initialState = OrderState(),
+                middlewares =
+                listOf(
+                    middleware {
+                        on<OrderAction.Parallel>(concurrent()) { _, action ->
+                            if (running.incrementAndFetch() == parallelism) allRunning.complete(Unit)
+                            // Completes only if all processors are in flight at the same time.
+                            allRunning.await()
+                            emit(action)
+                        }
+                    },
+                ),
+                reducer = reducer,
+                scope = newScope(),
+            )
+        try {
+            for (i in 0 until parallelism) store.dispatch(OrderAction.Parallel(i))
+
+            store.awaitItems(parallelism)
+
+            assertEquals((0 until parallelism).toSet(), store.currentState.items.toSet())
+        } finally {
+            allRunning.complete(Unit)
+            store.close()
+        }
+    }
+
+    @Test
+    fun `createStore rejects a non-positive concurrency`() {
+        assertFailsWith<IllegalArgumentException> {
+            createStore(initialState = OrderState(), reducer = reducer, scope = newScope(), concurrency = 0)
+        }
+    }
+}

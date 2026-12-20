@@ -2,34 +2,60 @@ package io.flowdux
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flatMapMerge
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeout
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 private const val DEFAULT_CONCURRENCY = 16
 
-@OptIn(ExperimentalCoroutinesApi::class, ExperimentalAtomicApi::class)
+/**
+ * Holds state and runs dispatched actions through the middleware chain into the reducer.
+ *
+ * ## Ordering
+ *
+ * Actions are queued in the order [dispatch] is called and each one starts its middleware
+ * processing in that order. An action whose processing never suspends (no processor, or a
+ * processor that only emits) therefore reaches the reducer in dispatch order.
+ *
+ * A processor that suspends (I/O, `delay`, waiting on a lock) lets later actions overtake it;
+ * that is what allows slow work to run concurrently. To keep dispatch order across suspending
+ * processors use the [sequential] strategy, which now queues them in dispatch order. The
+ * [concurrent] strategy does the opposite: it gives up ordering for that action type so its
+ * processors can start in parallel on other threads.
+ *
+ * ## Concurrency limit
+ *
+ * `concurrency` is the number of actions that may be in the middleware chain at the same time.
+ * When the limit is reached, later actions wait in the queue, including ones that need no
+ * processing, until a running one finishes. A [FlowHolderAction] is a stream rather than a unit
+ * of work and does not count against the limit, so long-lived streams such as connection
+ * listeners cannot exhaust it.
+ *
+ * ## Queueing
+ *
+ * [dispatch] never suspends and never drops an action, so the queue is unbounded: a producer
+ * that dispatches faster than the store can process grows memory instead of being slowed down.
+ */
+@OptIn(ExperimentalAtomicApi::class)
 class Store<S : State, A : Action> internal constructor(
     initialState: S,
     private val reducer: Reducer<S, A>,
@@ -39,65 +65,99 @@ class Store<S : State, A : Action> internal constructor(
     private val scope: CoroutineScope,
     private val concurrency: Int,
 ) {
-    private val actionFlow = Channel<A>()
+    init {
+        require(concurrency > 0) { "concurrency must be positive, but was $concurrency" }
+    }
+
+    // Unbounded on purpose: dispatch() is a non-suspending function that must neither block the
+    // caller nor drop actions, and enqueueing directly from the caller is what preserves order.
+    private val actionFlow = Channel<A>(Channel.UNLIMITED)
     private val _isClosed = AtomicBoolean(false)
     private val isLoggingEnabled = logger::class != NoOpStoreLogger::class
 
     val isClosed: Boolean get() = _isClosed.load()
 
     private val stateFlow =
-        actionFlow
-            .receiveAsFlow()
-            .flatMapMerge(concurrency) { processAction(it) }
-            .map { reduceAction(state.value, it) }
+        channelFlow {
+            val slots = Semaphore(concurrency)
+            for (action in actionFlow) {
+                slots.acquire()
+                val slot = Slot(slots)
+                // UNDISPATCHED: processing starts right here, in queue order, and runs until its
+                // first suspension before the next action is taken from the queue.
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        processAction(action, this@channelFlow, slot)
+                    } finally {
+                        slot.release()
+                    }
+                }
+            }
+        }.map { reduceAction(state.value, it) }
             .stateIn(scope, SharingStarted.Eagerly, initialState)
 
-    private fun processAction(a: A): Flow<A> = middlewares
-        .fold(flowOf(a)) { flow, middleware ->
-            flow.flatMapMerge(concurrency) { currentAction ->
-                if (isLoggingEnabled) logger.onMiddlewareProcessing(middleware.name, currentAction)
-                middleware.process(
-                    getState = { currentState },
-                    action = currentAction,
-                )
-            }
-        }.run {
-            if (isLoggingEnabled) {
-                onEach { logger.onMiddlewaresCompleted(it) }
-            } else {
-                this
-            }
-        }.catch { error ->
+    private suspend fun processAction(action: A, output: SendChannel<A>, slot: Slot) {
+        try {
+            coroutineScope { runChain(action, index = 0, output, slot) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (
+            @Suppress("TooGenericExceptionCaught") error: Throwable,
+        ) {
             if (isLoggingEnabled) logger.onErrorOccurred(error)
-            emitAll(
-                errorProcessor.process(error).run {
-                    if (isLoggingEnabled) {
-                        onEach { logger.onErrorHandled(it) }
-                    } else {
-                        this
-                    }
-                },
-            )
+            errorProcessor.process(error).collect { handled ->
+                if (isLoggingEnabled) logger.onErrorHandled(handled)
+                output.send(handled)
+            }
         }
+    }
+
+    /**
+     * Runs [action] through the middlewares from [index] on and sends what comes out of the last
+     * one to [output]. Every action a middleware emits continues down the chain in its own
+     * coroutine, so a slow continuation does not hold back the middleware's next emission.
+     */
+    private suspend fun runChain(action: A, index: Int, output: SendChannel<A>, slot: Slot) {
+        if (action is FlowHolderAction) slot.release()
+        if (index == middlewares.size) {
+            if (isLoggingEnabled) logger.onMiddlewaresCompleted(action)
+            output.send(action)
+            return
+        }
+        val middleware = middlewares[index]
+        if (isLoggingEnabled) logger.onMiddlewareProcessing(middleware.name, action)
+        coroutineScope {
+            middleware.process(getState = { currentState }, action = action).collect { emitted ->
+                launch(start = CoroutineStart.UNDISPATCHED) { runChain(emitted, index + 1, output, slot) }
+            }
+        }
+    }
+
+    /** One processing slot of the store; safe to release more than once. */
+    private class Slot(private val slots: Semaphore) {
+        private val released = AtomicBoolean(false)
+
+        fun release() {
+            if (released.compareAndSet(expectedValue = false, newValue = true)) slots.release()
+        }
+    }
 
     val state: StateFlow<S> = stateFlow
 
     val currentState: S get() = stateFlow.value
 
+    /**
+     * Queues [action] for processing. Returns immediately; see the class documentation for the
+     * ordering this guarantees. Dispatching to a closed store is ignored and reported to the logger.
+     */
     fun dispatch(action: A) {
         if (_isClosed.load()) {
             if (isLoggingEnabled) logger.onDispatchAfterClose(action)
             return
         }
-        scope.launch {
-            try {
-                if (isLoggingEnabled) logger.onActionDispatched(action)
-                actionFlow.send(action)
-            } catch (_: ClosedSendChannelException) {
-                // Race condition: close() called between isClosed check and send
-                if (isLoggingEnabled) logger.onDispatchAfterClose(action)
-            }
-        }
+        if (isLoggingEnabled) logger.onActionDispatched(action)
+        // Fails only when close() ran between the check above and here.
+        if (actionFlow.trySend(action).isFailure && isLoggingEnabled) logger.onDispatchAfterClose(action)
     }
 
     fun close() {
@@ -168,6 +228,16 @@ class Store<S : State, A : Action> internal constructor(
     private class DrainSentinel(val signal: CompletableDeferred<Unit>) : Action
 }
 
+/**
+ * Creates a [Store].
+ *
+ * @param middlewares Middlewares an action passes through, in order, before the reducer.
+ * @param scope Scope the store's pipeline runs in. Closing the store cancels it.
+ * @param concurrency How many actions may be in the middleware chain at the same time; must be
+ *        positive. Never-ending [FlowHolderAction] streams do not count. See [Store] for what
+ *        happens when the limit is reached.
+ * @throws IllegalArgumentException if [concurrency] is not positive.
+ */
 fun <S : State, A : Action> createStore(
     initialState: S,
     middlewares: List<Middleware<S, A>> = emptyList(),
