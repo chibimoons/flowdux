@@ -29,7 +29,8 @@
 ## 리뷰에서 추가된 동작
 
 - `Dispatch` 전달 스트림의 내부 액션은 큐에 64개가 쌓이면 스트림이 대기한다 (suspend할 수 있는 경로에만 backpressure). 리모트 리스너의 수신도 이 경로라 네트워크까지 backpressure가 걸린다.
-- 내보내기 한도는 해당 단계(미들웨어 하나의 처리)가 끝나면 반납하고, 내보낸 `FlowHolderAction`은 한도를 쓰지 않는다.
+- dispatch된 액션 하나에 대해, 체인의 각 위치에서 동시에 진행되는 단계 수를 `concurrency`로 제한한다 (이전 `flatMapMerge(concurrency)` 체인과 같은 범위). 뒤 위치가 막히면 앞 위치까지 대기가 전달된다. 내보낸 `FlowHolderAction`은 한도를 쓰지 않는다.
+- 에러 복구(`ErrorProcessor`)도 처리 자리를 하나 쓴다.
 - 스코프가 끝나면 스토어도 닫힌다. 닫힌 뒤 dispatch는 버려지고 로거에 보고된다.
 
 ## 제약 조건·미해결

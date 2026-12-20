@@ -50,6 +50,12 @@ class DispatchOrderTest {
             override fun toFlowAction(): Flow<Action> = flow { while (true) emit(Noise) }
         }
 
+        object Fail : OrderAction
+
+        object Produce : OrderAction
+
+        object Work : OrderAction
+
         /** Like [Flood], but its inner actions go back through the whole pipeline. */
         object FloodDispatch :
             OrderAction,
@@ -366,6 +372,72 @@ class DispatchOrderTest {
         val store = createStore(initialState = OrderState(), reducer = reducer, scope = scope)
 
         assertEquals(true, store.isClosed)
+    }
+
+    @Test
+    fun `error recovery counts against the concurrency limit`() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val recovering = AtomicInt(0)
+        val store =
+            createStore(
+                initialState = OrderState(),
+                middlewares = listOf(middleware { on<OrderAction.Fail> { _, _ -> error("boom") } }),
+                reducer = reducer,
+                errorProcessor =
+                object : ErrorProcessor<OrderAction> {
+                    override fun process(throwable: Throwable): Flow<OrderAction> = flow {
+                        recovering.incrementAndFetch()
+                        gate.await()
+                        emit(OrderAction.Append(-1))
+                    }
+                },
+                scope = newScope(),
+                concurrency = 1,
+            )
+        try {
+            repeat(5) { store.dispatch(OrderAction.Fail) }
+
+            withTimeout(TIMEOUT_MS) { while (recovering.load() < 1) delay(10) }
+            // One slot: the other failures must wait for the first recovery to finish.
+            repeat(20) { delay(10) }
+            assertEquals(1, recovering.load())
+
+            gate.complete(Unit)
+            store.awaitItems(5)
+        } finally {
+            gate.complete(Unit)
+            store.close()
+        }
+    }
+
+    @Test
+    fun `an endless producer is slowed down when work further down the chain is blocked`() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val store =
+            createStore(
+                initialState = OrderState(),
+                middlewares =
+                listOf(
+                    middleware { on<OrderAction.Produce> { _, _ -> while (true) emit(OrderAction.Work) } },
+                    middleware { },
+                    middleware { on<OrderAction.Work>(concurrent()) { _, _ -> gate.await() } },
+                ),
+                reducer = reducer,
+                scope = newScope(),
+                concurrency = 2,
+            )
+        try {
+            store.dispatch(OrderAction.Produce)
+            store.dispatch(OrderAction.Append(1))
+
+            // Only possible if the producer suspends instead of spinning on the pipeline's thread.
+            store.awaitItems(1)
+
+            assertEquals(listOf(1), store.currentState.items)
+        } finally {
+            gate.complete(Unit)
+            store.close()
+        }
     }
 
     @Test

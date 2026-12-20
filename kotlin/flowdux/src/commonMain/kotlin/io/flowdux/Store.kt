@@ -19,7 +19,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
+import kotlin.concurrent.atomics.AtomicArray
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -98,7 +100,7 @@ class Store<S : State, A : Action> internal constructor(
             for (queued in actionFlow) {
                 val action = unwrap(queued)
                 slots.acquire()
-                val slot = Slot(slots)
+                val slot = Slot(slots, levels = middlewares.size + 1, limit = concurrency)
                 // UNDISPATCHED: processing starts right here, in queue order, and runs until its
                 // first suspension before the next action is taken from the queue.
                 if (action is FlowHolderAction) slot.release()
@@ -128,9 +130,12 @@ class Store<S : State, A : Action> internal constructor(
             @Suppress("TooGenericExceptionCaught") error: Throwable,
         ) {
             if (isLoggingEnabled) logger.onErrorOccurred(error)
-            errorProcessor.process(error).collect { handled ->
-                if (isLoggingEnabled) logger.onErrorHandled(handled)
-                output.send(handled)
+            // The failed work has given its slot back by now; recovery is work too.
+            slot.withSlot {
+                errorProcessor.process(error).collect { handled ->
+                    if (isLoggingEnabled) logger.onErrorHandled(handled)
+                    output.send(handled)
+                }
             }
         }
     }
@@ -140,11 +145,12 @@ class Store<S : State, A : Action> internal constructor(
      * one to [output].
      *
      * Every action a middleware emits continues down the chain in its own coroutine, so a slow
-     * next step does not hold back the middleware's next emission. At most `concurrency` of those
-     * next steps are in flight per emitter; beyond that the emitter suspends, which is the
-     * backpressure that keeps a fast stream from piling up work. [emitterPermit] is this step's
-     * share of that allowance and is returned when the step itself is done, not when everything
-     * it emitted is. An emitted [FlowHolderAction] takes no share, since it may never end.
+     * next step does not hold back the middleware's next emission. For one dispatched action, at
+     * most `concurrency` steps are in flight at each position in the chain; beyond that whoever
+     * emits into that position suspends. This is the backpressure that keeps a fast producer
+     * from piling up work, and it reaches back up the chain when a later position is blocked.
+     * [emitterPermit] is this step's share of its position's allowance and is returned when the
+     * step itself is done. An emitted [FlowHolderAction] takes no share, since it may never end.
      *
      * [holdsSlot] says whether this part of the work counts against the store's concurrency
      * limit. It is dropped for a [FlowHolderAction] and everything that comes out of it: a stream
@@ -178,10 +184,15 @@ class Store<S : State, A : Action> internal constructor(
             val middleware = middlewares[index]
             if (isLoggingEnabled) logger.onMiddlewareProcessing(middleware.name, action)
             coroutineScope {
-                val inFlight = Semaphore(concurrency)
                 middleware.process(getState = { currentState }, action = action).collect { emitted ->
-                    // A stream may never end, so it must not use up the emitter's allowance.
-                    val permit = if (emitted is FlowHolderAction) null else inFlight.also { it.acquire() }
+                    // A stream may never end, so it must not use up the next step's allowance.
+                    val permit = if (emitted is FlowHolderAction) {
+                        null
+                    } else {
+                        slot.stepLimit(index + 1).also {
+                            it.acquire()
+                        }
+                    }
                     // UNDISPATCHED keeps emission order, and lets the continuation register its
                     // slot use before this emitter can give up its own.
                     launch(start = CoroutineStart.UNDISPATCHED) {
@@ -197,13 +208,15 @@ class Store<S : State, A : Action> internal constructor(
     }
 
     /**
-     * One processing slot of the store. It is taken when an action is picked from the queue and
-     * freed when the last piece of counted work for that action finishes, or right away for an
-     * action that has none.
+     * One processing slot of the store, plus the per-position limits of the action using it.
+     *
+     * The slot is taken when an action is picked from the queue and freed when the last piece of
+     * counted work for that action finishes, or right away for an action that has none.
      */
-    private class Slot(private val slots: Semaphore) {
+    private class Slot(private val slots: Semaphore, levels: Int, private val limit: Int) {
         private val working = AtomicInt(0)
         private val released = AtomicBoolean(false)
+        private val stepLimits = AtomicArray<Semaphore?>(arrayOfNulls(levels + 1))
 
         fun enter() {
             working.incrementAndFetch()
@@ -216,6 +229,26 @@ class Store<S : State, A : Action> internal constructor(
         /** Safe to call more than once. */
         fun release() {
             if (released.compareAndSet(expectedValue = false, newValue = true)) slots.release()
+        }
+
+        /** Runs [block] holding a slot, taking one again if this one was already given back. */
+        suspend fun withSlot(block: suspend () -> Unit) {
+            if (!released.load()) {
+                block()
+                return
+            }
+            slots.withPermit { block() }
+        }
+
+        /** Limit on the steps in flight at chain position [index]; created on first use. */
+        fun stepLimit(index: Int): Semaphore {
+            stepLimits.loadAt(index)?.let { return it }
+            val created = Semaphore(limit)
+            return if (stepLimits.compareAndSetAt(index, expectedValue = null, newValue = created)) {
+                created
+            } else {
+                stepLimits.loadAt(index)!!
+            }
         }
     }
 
