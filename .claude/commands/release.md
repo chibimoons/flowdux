@@ -1,6 +1,8 @@
 # 릴리즈
 
-릴리즈를 수행합니다. 인자로 버전을 받습니다: `/release 1.16.0`
+Kotlin 릴리즈를 수행합니다. 인자로 버전을 받습니다: `/release 1.16.0`
+
+> Dart 패키지(`flowdux`, `flowdux_flutter`)는 이 커맨드 대상이 아닙니다. `docs/dev/git-workflow.md`의 "릴리즈 프로세스 (Dart)"를 따르세요.
 
 ## 1. Git Workflow 규칙 로드
 

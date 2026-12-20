@@ -41,7 +41,7 @@ hotfix/xxx
   └── PR → develop (develop에도 동기화)
 ```
 
-## 릴리즈 프로세스
+## 릴리즈 프로세스 (Kotlin)
 
 1. `develop`에서 `release/x.x.x` 브랜치 생성
 2. `gradle.properties` → `flowdux.version` 업데이트
@@ -50,6 +50,25 @@ hotfix/xxx
 5. 최신 main 동기화: `git checkout main && git pull --ff-only`
 6. 태그: `git tag x.x.x && git push origin x.x.x`
 7. GitHub Actions 자동 배포 (~25분)
+
+## 릴리즈 프로세스 (Dart)
+
+`flowdux`와 `flowdux_flutter`는 버전이 서로 독립이다. **태그 하나가 패키지 하나를 배포한다.**
+
+| 태그 | 배포 대상 |
+|------|----------|
+| `flowdux-v<x.y.z>` | `dart/flowdux` |
+| `flowdux_flutter-v<x.y.z>` | `dart/flowdux_flutter` |
+
+1. 해당 패키지의 `pubspec.yaml` version과 `CHANGELOG.md` 업데이트 → PR 머지
+2. `./scripts/test-pubdev.sh`로 검증
+3. 버전 bump가 머지된 커밋에 태그: `git tag flowdux-v<x.y.z> && git push origin flowdux-v<x.y.z>`
+4. GitHub Actions(`publish-dart.yml`)가 해당 패키지만 pub.dev에 배포
+
+- 태그 버전은 `pubspec.yaml`의 version과 같아야 한다 (다르면 CI 실패)
+- 두 패키지를 함께 릴리즈하면 `flowdux` 태그를 먼저 push하고 배포 완료 후 `flowdux_flutter` 태그를 push
+- `dart-v*`, `dart/*`는 과거 규칙의 태그 — 새로 만들지 말 것
+- 상세: `docs/design/PUBDEV_LOCAL_TEST.md`
 
 ## 브랜치 네이밍
 
